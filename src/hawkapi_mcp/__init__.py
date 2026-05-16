@@ -14,7 +14,7 @@ mount_mcp(app)  # serves POST /mcp
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from hawkapi_mcp._mount import mount_mcp
 from hawkapi_mcp._server import MCP_PROTOCOL_VERSION, MCPServer

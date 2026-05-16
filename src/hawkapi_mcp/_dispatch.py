@@ -4,6 +4,14 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import quote
+
+from hawkapi_mcp._errors import INVALID_PARAMS, RpcError
+
+
+def _reject_control_chars(value: str, where: str) -> None:
+    if "\r" in value or "\n" in value or "\x00" in value:
+        raise RpcError(INVALID_PARAMS, f"control characters in {where}")
 
 
 async def dispatch_tool(
@@ -11,6 +19,8 @@ async def dispatch_tool(
     method: str,
     path: str,
     arguments: dict[str, Any],
+    *,
+    client: tuple[str, int] | None = None,
 ) -> tuple[int, bytes, dict[str, str]]:
     """Call a HawkAPI route via raw ASGI and return ``(status, body, headers)``.
 
@@ -37,12 +47,24 @@ async def dispatch_tool(
             continue
         loc, name = key.split(".", 1)
         rendered = "" if value is None else str(value)
+        _reject_control_chars(rendered, "argument")
         if loc == "path":
-            resolved_path = resolved_path.replace(f"{{{name}}}", rendered)
+            encoded = quote(rendered, safe="")
+            resolved_path = resolved_path.replace(f"{{{name}}}", encoded)
         elif loc == "query":
-            query_pairs.append(f"{name}={rendered}")
+            query_pairs.append(f"{quote(name, safe='')}={quote(rendered, safe='')}")
         elif loc == "header":
-            headers.append((name.lower().encode("latin-1"), rendered.encode("latin-1")))
+            _reject_control_chars(name, "header name")
+            try:
+                name_bytes = name.lower().encode("latin-1")
+                value_bytes = rendered.encode("latin-1")
+            except UnicodeEncodeError as exc:
+                raise RpcError(INVALID_PARAMS, "invalid header encoding") from exc
+            headers.append((name_bytes, value_bytes))
+
+    # Any unfilled placeholders are a hard error — never let `{...}` leak to ASGI.
+    if "{" in resolved_path or "}" in resolved_path:
+        raise RpcError(INVALID_PARAMS, "missing path parameter")
 
     if body_bytes:
         headers.append((b"content-length", str(len(body_bytes)).encode("latin-1")))
@@ -57,7 +79,7 @@ async def dispatch_tool(
         "raw_path": resolved_path.encode("utf-8"),
         "query_string": "&".join(query_pairs).encode("latin-1"),
         "headers": headers,
-        "client": ("127.0.0.1", 0),
+        "client": client if client is not None else ("mcp-bridge", 0),
         "server": ("127.0.0.1", 80),
         "root_path": "",
         "app": app,

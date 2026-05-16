@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
 from hawkapi_mcp._dispatch import dispatch_tool
+from hawkapi_mcp._errors import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    RpcError,
+)
 from hawkapi_mcp._tools import openapi_to_tools
 
 MCP_PROTOCOL_VERSION = "2025-06-18"
 
+# Re-exported for backward compatibility with anyone importing the constants
+# from this module.
 _PARSE_ERROR = -32700
-_INVALID_REQUEST = -32600
-_METHOD_NOT_FOUND = -32601
-_INVALID_PARAMS = -32602
-_INTERNAL_ERROR = -32603
+_INVALID_REQUEST = INVALID_REQUEST
+_METHOD_NOT_FOUND = METHOD_NOT_FOUND
+_INVALID_PARAMS = INVALID_PARAMS
+_INTERNAL_ERROR = INTERNAL_ERROR
 
 
 class MCPServer:
@@ -43,14 +53,18 @@ class MCPServer:
         self._include_only = include_only
         self._exclude = exclude
         self._tools_cache: list[dict[str, Any]] | None = None
+        self._tools_lock = asyncio.Lock()
 
-    def _tools(self) -> list[dict[str, Any]]:
-        if self._tools_cache is None:
-            spec = self._app.openapi() if hasattr(self._app, "openapi") else {}
-            self._tools_cache = openapi_to_tools(
-                spec, include_only=self._include_only, exclude=self._exclude
-            )
-        return self._tools_cache
+    async def _tools(self) -> list[dict[str, Any]]:
+        if self._tools_cache is not None:
+            return self._tools_cache
+        async with self._tools_lock:
+            if self._tools_cache is None:
+                spec = self._app.openapi() if hasattr(self._app, "openapi") else {}
+                self._tools_cache = openapi_to_tools(
+                    spec, include_only=self._include_only, exclude=self._exclude
+                )
+            return self._tools_cache
 
     def invalidate_tools(self) -> None:
         self._tools_cache = None
@@ -74,7 +88,7 @@ class MCPServer:
 
         try:
             result = await self._dispatch_method(method, params)
-        except _RpcError as exc:
+        except RpcError as exc:
             if is_notification:
                 return None
             return _error(msg_id, exc.code, exc.message)
@@ -99,21 +113,22 @@ class MCPServer:
         if method == "notifications/initialized":
             return {}
         if method == "tools/list":
-            return {"tools": [_external_tool(t) for t in self._tools()]}
+            return {"tools": [_external_tool(t) for t in await self._tools()]}
         if method == "tools/call":
             return await self._call_tool(params)
-        raise _RpcError(_METHOD_NOT_FOUND, f"Unknown method: {method}")
+        raise RpcError(_METHOD_NOT_FOUND, f"Unknown method: {method}")
 
     async def _call_tool(self, params: dict[str, Any]) -> dict[str, Any]:
         name = params.get("name")
         arguments = params.get("arguments") or {}
         if not isinstance(name, str):
-            raise _RpcError(_INVALID_PARAMS, "'name' is required")
+            raise RpcError(_INVALID_PARAMS, "'name' is required")
         if not isinstance(arguments, dict):
-            raise _RpcError(_INVALID_PARAMS, "'arguments' must be an object")
-        tool = next((t for t in self._tools() if t["name"] == name), None)
+            raise RpcError(_INVALID_PARAMS, "'arguments' must be an object")
+        tools = await self._tools()
+        tool = next((t for t in tools if t["name"] == name), None)
         if tool is None:
-            raise _RpcError(_METHOD_NOT_FOUND, f"Tool '{name}' not found")
+            raise RpcError(_METHOD_NOT_FOUND, f"Tool '{name}' not found")
         meta = tool["_meta"]
         status, body, headers = await dispatch_tool(
             self._app, meta["method"], meta["path"], arguments
@@ -131,11 +146,8 @@ class MCPServer:
         }
 
 
-class _RpcError(Exception):
-    def __init__(self, code: int, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
+# Backward-compatible alias — older code may import _RpcError from this module.
+_RpcError = RpcError
 
 
 def _error(msg_id: Any, code: int, message: str) -> dict[str, Any]:
