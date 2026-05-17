@@ -30,8 +30,8 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://pypi.org/project/hawkapi-mcp/"
-Repository = "https://github.com/ashimov/hawkapi-mcp"
-Issues = "https://github.com/ashimov/hawkapi-mcp/issues"
+Repository = "https://github.com/Hawk-API/hawkapi-mcp"
+Issues = "https://github.com/Hawk-API/hawkapi-mcp/issues"
 
 [project.optional-dependencies]
 dev = [

@@ -1,6 +1,6 @@
 # hawkapi-mcp
 
-MCP (Model Context Protocol) server for [HawkAPI](https://github.com/ashimov/HawkAPI). Auto-exports every route as an agent tool — any MCP-compatible client can call your API.
+MCP (Model Context Protocol) server for [HawkAPI](https://github.com/Hawk-API/HawkAPI). Auto-exports every route as an agent tool — any MCP-compatible client can call your API.
 
 ## Install
 
@@ -89,7 +89,7 @@ The endpoint accepts both single JSON-RPC objects and batches.
 ## Development
 
 ```bash
-git clone https://github.com/ashimov/hawkapi-mcp.git
+git clone https://github.com/Hawk-API/hawkapi-mcp.git
 cd hawkapi-mcp
 uv sync --extra dev
 uv run pytest -q

@@ -25,4 +25,4 @@ Initial release.
 - Batch JSON-RPC requests supported.
 - Internal ASGI dispatch — tool calls run against the same app instance, so all middleware / auth / DI apply.
 
-[0.1.0]: https://github.com/ashimov/hawkapi-mcp/releases/tag/v0.1.0
+[0.1.0]: https://github.com/Hawk-API/hawkapi-mcp/releases/tag/v0.1.0
