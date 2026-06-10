@@ -276,6 +276,7 @@ def test_unauthenticated_mount_without_optin_raises() -> None:
 
 def test_mount_with_dependencies_does_not_raise() -> None:
     app = HawkAPI(openapi_url=None, docs_url=None, redoc_url=None, scalar_url=None)
+
     async def require_auth() -> None:
         return None
 
