@@ -16,10 +16,15 @@ mount_mcp(app, dependencies=[...])  # serves POST /mcp
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+from importlib.metadata import PackageNotFoundError, version
 
 from hawkapi_mcp._mount import mount_mcp
 from hawkapi_mcp._server import MCP_PROTOCOL_VERSION, MCPServer
+
+try:
+    __version__ = version("hawkapi-mcp")
+except PackageNotFoundError:  # pragma: no cover - running from a source tree without install
+    __version__ = "0.0.0"
 
 __all__ = [
     "MCPServer",
