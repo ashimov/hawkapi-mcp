@@ -14,6 +14,10 @@ from hawkapi_mcp._server import MCPServer
 
 _MAX_JSON_DEPTH = 64
 
+# Outer-request headers forwarded into the synthetic inner ASGI call so that
+# inner-route auth dependencies see the real caller's credentials.
+_FORWARDED_HEADERS = ("authorization", "cookie")
+
 
 def mount_mcp(
     app: Any,
@@ -24,8 +28,11 @@ def mount_mcp(
     include_only: set[str] | None = None,
     exclude: set[str] | None = None,
     dependencies: list[Any] | None = None,
+    allow_unauthenticated: bool = False,
     max_batch: int = 100,
     max_body_bytes: int = 1_048_576,
+    cache_ttl_seconds: float | None = None,
+    strip_response_headers: set[str] | None = None,
 ) -> MCPServer:
     """Mount an MCP JSON-RPC endpoint at *path*.
 
@@ -37,13 +44,29 @@ def mount_mcp(
     ----------
     dependencies:
         Optional list of HawkAPI dependencies (e.g. auth) attached to the
-        ``POST {path}`` route. If you do not pass *include_only* AND not
-        *exclude*, a warning is emitted because the endpoint exposes every
-        route — wire authentication here, or filter explicitly.
+        ``POST {path}`` route. The ``/mcp`` endpoint exposes every route, so it
+        MUST be protected: if *dependencies* is ``None`` and
+        *allow_unauthenticated* is ``False`` (the default), :func:`mount_mcp`
+        raises ``RuntimeError`` at mount time rather than silently exposing an
+        unauthenticated endpoint.
+    allow_unauthenticated:
+        Explicit opt-in to mount ``/mcp`` with no auth dependencies. Intended
+        for local development or deployments where auth is enforced upstream.
+        Defaults to ``False``.
     max_batch:
         Maximum number of items in a JSON-RPC batch request. Defaults to 100.
     max_body_bytes:
         Maximum accepted request body size in bytes. Defaults to 1 MiB.
+    cache_ttl_seconds:
+        If set, the tool catalog is re-derived from ``app.openapi()`` after this
+        many seconds, so routes removed/disabled at runtime stop being
+        dispatchable. Defaults to ``None`` (cache forever; call
+        :meth:`MCPServer.invalidate_tools` to refresh manually).
+    strip_response_headers:
+        Extra response header names (case-insensitive) to strip from the
+        ``structuredContent`` returned to the agent, on top of the built-in
+        credential blocklist (``set-cookie``, ``authorization``, ``x-*-token``,
+        ``x-*-secret``).
 
     Example::
 
@@ -55,7 +78,8 @@ def mount_mcp(
         @app.get("/users/{user_id:int}")
         async def get_user(user_id: int): ...
 
-        mount_mcp(app)  # serves /mcp
+        # /mcp MUST be protected — attach auth or opt out explicitly.
+        mount_mcp(app, dependencies=[...])  # serves /mcp
     """
     if include_only is None and exclude is None:
         warnings.warn(
@@ -65,12 +89,24 @@ def mount_mcp(
             stacklevel=2,
         )
 
+    if dependencies is None and not allow_unauthenticated:
+        raise RuntimeError(
+            "mount_mcp() refuses to expose an unauthenticated /mcp endpoint. "
+            "Pass dependencies=[...] to require auth on the route, or set "
+            "allow_unauthenticated=True to explicitly opt out (e.g. local dev "
+            "or auth enforced upstream). The /mcp endpoint MUST be protected: "
+            "it can invoke every route and the synthetic inner ASGI call "
+            "bypasses middleware-only auth."
+        )
+
     server = MCPServer(
         app,
         server_name=server_name,
         server_version=server_version,
         include_only=include_only,
         exclude=exclude,
+        cache_ttl_seconds=cache_ttl_seconds,
+        strip_response_headers=strip_response_headers,
     )
 
     async def mcp_handler(request: Request) -> Response | JSONResponse:
@@ -104,17 +140,27 @@ def mount_mcp(
         if _json_depth(payload) > _MAX_JSON_DEPTH:
             return _error_response("JSON nesting too deep.")
 
+        # Propagate the real caller's credentials and address into the synthetic
+        # inner ASGI call so inner-route Depends(auth) sees the originating
+        # request rather than the bridge.
+        forwarded = _forwarded_headers(request)
+        client = _client_addr(request)
+
         if isinstance(payload, list):
             if len(payload) > max_batch:
                 return _error_response("Batch too large.", status=400)
             responses: list[dict[str, Any]] = []
             for item in payload:
-                resp = await server.handle(item if isinstance(item, dict) else {})
+                resp = await server.handle(
+                    item if isinstance(item, dict) else {},
+                    extra_headers=forwarded,
+                    client=client,
+                )
                 if resp is not None:
                     responses.append(resp)
             return JSONResponse(responses)
         if isinstance(payload, dict):
-            resp = await server.handle(payload)
+            resp = await server.handle(payload, extra_headers=forwarded, client=client)
             if resp is None:
                 return Response(status_code=204)
             return JSONResponse(resp)
@@ -147,6 +193,31 @@ def _json_depth(value: Any, _depth: int = 0) -> int:
             return _depth
         return max(_json_depth(v, _depth + 1) for v in value)
     return _depth
+
+
+def _forwarded_headers(request: Request) -> list[tuple[bytes, bytes]]:
+    """Extract credential headers from the outer /mcp request to forward inward."""
+    forwarded: list[tuple[bytes, bytes]] = []
+    for name in _FORWARDED_HEADERS:
+        value = request.headers.get(name)
+        if value:
+            try:
+                forwarded.append((name.encode("latin-1"), value.encode("latin-1")))
+            except UnicodeEncodeError:
+                continue
+    return forwarded
+
+
+def _client_addr(request: Request) -> tuple[str, int] | None:
+    """Best-effort extraction of the real client (host, port) from the request."""
+    client = getattr(request, "client", None)
+    if client is None:
+        return None
+    host = getattr(client, "host", None)
+    port = getattr(client, "port", None)
+    if host is None:
+        return None
+    return (str(host), int(port) if port is not None else 0)
 
 
 def _error_response(message: str, *, status: int = 400) -> JSONResponse:

@@ -8,7 +8,9 @@ from hawkapi import HawkAPI
 from hawkapi_mcp import mount_mcp
 
 app = HawkAPI()
-mount_mcp(app)  # serves POST /mcp
+# /mcp MUST be protected: pass dependencies=[...] to require auth, or
+# allow_unauthenticated=True to opt out explicitly (dev / upstream auth).
+mount_mcp(app, dependencies=[...])  # serves POST /mcp
 ```
 """
 

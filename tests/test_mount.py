@@ -18,7 +18,7 @@ def client() -> TestClient:
     async def ping() -> JSONResponse:
         return JSONResponse({"pong": True})
 
-    mount_mcp(app)
+    mount_mcp(app, allow_unauthenticated=True)
     return TestClient(app)
 
 

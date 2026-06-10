@@ -25,8 +25,11 @@ async def get_user(user_id: int) -> JSONResponse:
 async def create_item(body: dict) -> JSONResponse:
     return JSONResponse({"created": body})
 
-mount_mcp(app)  # serves POST /mcp
+mount_mcp(app, allow_unauthenticated=True)  # serves POST /mcp — dev only; see Auth
 ```
+
+> `/mcp` MUST be protected in production — pass `dependencies=[...]` to require
+> auth, or `allow_unauthenticated=True` to opt out explicitly. See [Auth](#auth).
 
 Point any MCP-compatible client at `http://your-host/mcp`. Every HawkAPI route becomes a tool — its `operationId` is the tool name, the OpenAPI schema becomes the input schema.
 
@@ -46,8 +49,9 @@ The decorator combines path / query / header parameters and the JSON request bod
 | Path parameter | `path.<name>` |
 | Query parameter | `query.<name>` |
 | Header parameter | `header.<name>` |
-| Cookie parameter | `cookie.<name>` |
 | JSON body | `body` |
+
+Cookie parameters are deliberately **not** exposed as tool inputs — exposing session cookies as data trains agents to handle credentials as ordinary fields. Forward credentials via the request to `/mcp` instead (see [Auth](#auth)).
 
 `tools/call` example:
 
@@ -64,6 +68,8 @@ The decorator combines path / query / header parameters and the JSON request bod
 ```
 
 The tool result has the response body in `content[0].text` and the raw HTTP status / headers in `structuredContent`. `isError` is `true` for any 4xx/5xx response.
+
+Credential-bearing response headers are stripped from `structuredContent` before the agent sees them: `set-cookie`, `authorization`, and anything matching `x-*-token` / `x-*-secret`. Add more via `strip_response_headers={...}`.
 
 ## Filtering tools
 
@@ -84,7 +90,42 @@ The endpoint accepts both single JSON-RPC objects and batches.
 
 ## Auth
 
-`hawkapi-mcp` does not define its own auth layer — wire your HawkAPI middleware (HTTPBearer, OAuth2, API key) on the MCP route just like any other path. Header arguments forwarded by the client land in the request before middleware runs.
+**The `/mcp` endpoint exposes every route and MUST be protected.** A single MCP
+tool call can invoke any route, and the bridge synthesises an inner ASGI request
+— so middleware that only guards inner routes can be bypassed. To make this
+hard to get wrong, `mount_mcp()` raises `RuntimeError` at mount time unless you
+either:
+
+* pass `dependencies=[...]` to attach auth (e.g. `Depends`) to the `/mcp` route, or
+* explicitly opt out with `allow_unauthenticated=True` (local dev, or auth
+  enforced upstream).
+
+```python
+from hawkapi import Depends
+from hawkapi_mcp import mount_mcp
+
+mount_mcp(app, dependencies=[Depends(verify_token)])  # protected
+mount_mcp(app, allow_unauthenticated=True)            # explicit opt-out
+```
+
+`hawkapi-mcp` does not define its own auth layer — wire your HawkAPI dependencies
+(HTTPBearer, OAuth2, API key) on the MCP route just like any other path. The
+caller's `Authorization` and `Cookie` headers on the outer `/mcp` request are
+forwarded into the synthetic inner request, so inner-route `Depends(auth)` sees
+the real credentials (and the real client address is propagated where available).
+Header arguments forwarded by the client land in the request before middleware runs.
+
+## Tool catalog freshness
+
+The tool catalog is derived from `app.openapi()` and cached. By default it is
+cached for the process lifetime, so routes added/removed/disabled at runtime are
+**not** reflected — call `server.invalidate_tools()` to force a refresh, or pass
+`cache_ttl_seconds=...` to `mount_mcp()` (or `MCPServer`) to auto-refresh after
+the given interval:
+
+```python
+mount_mcp(app, dependencies=[...], cache_ttl_seconds=60)
+```
 
 ## Development
 

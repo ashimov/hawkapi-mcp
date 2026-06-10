@@ -74,7 +74,9 @@ def _input_schema(op: dict[str, Any]) -> dict[str, Any]:
             continue
         loc = param.get("in")
         name = param.get("name")
-        if not isinstance(name, str) or loc not in {"path", "query", "header", "cookie"}:
+        # "cookie" is deliberately excluded: exposing session cookies as tool
+        # inputs trains agents to handle credentials as ordinary data.
+        if not isinstance(name, str) or loc not in {"path", "query", "header"}:
             continue
         schema = param.get("schema") or {"type": "string"}
         key = f"{loc}.{name}"

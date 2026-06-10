@@ -161,3 +161,35 @@ async def test_filter_exclude(app: HawkAPI) -> None:
     names = {t["name"] for t in resp["result"]["tools"]}
     assert "create_item" not in names
     assert "ping" in names
+
+
+async def test_cache_ttl_refetches_after_expiry(app: HawkAPI) -> None:
+    calls = {"n": 0}
+    real_openapi = app.openapi
+
+    def counting_openapi() -> dict:  # type: ignore[type-arg]
+        calls["n"] += 1
+        return real_openapi()
+
+    app.openapi = counting_openapi  # type: ignore[method-assign]
+
+    server = MCPServer(app, cache_ttl_seconds=0)  # 0 → always expired
+    await server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    await server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert calls["n"] == 2
+
+
+async def test_no_ttl_caches_forever(app: HawkAPI) -> None:
+    calls = {"n": 0}
+    real_openapi = app.openapi
+
+    def counting_openapi() -> dict:  # type: ignore[type-arg]
+        calls["n"] += 1
+        return real_openapi()
+
+    app.openapi = counting_openapi  # type: ignore[method-assign]
+
+    server = MCPServer(app)
+    await server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    await server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert calls["n"] == 1

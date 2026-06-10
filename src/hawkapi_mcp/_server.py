@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import time
 from typing import Any
 
 from hawkapi_mcp._dispatch import dispatch_tool
@@ -17,6 +19,12 @@ from hawkapi_mcp._errors import (
 from hawkapi_mcp._tools import openapi_to_tools
 
 MCP_PROTOCOL_VERSION = "2025-06-18"
+
+# Response headers never surfaced to the agent via ``structuredContent``.
+# Anything matching these would leak credentials/session material set by the
+# inner route back to the (untrusted) MCP client.
+_SENSITIVE_HEADERS = frozenset({"set-cookie", "authorization"})
+_SENSITIVE_HEADER_PATTERN = re.compile(r"^x-.*-(token|secret)$", re.IGNORECASE)
 
 # Re-exported for backward compatibility with anyone importing the constants
 # from this module.
@@ -46,31 +54,53 @@ class MCPServer:
         server_version: str | None = None,
         include_only: set[str] | None = None,
         exclude: set[str] | None = None,
+        cache_ttl_seconds: float | None = None,
+        strip_response_headers: set[str] | None = None,
     ) -> None:
         self._app = app
         self._name = server_name or getattr(app, "title", "hawkapi-mcp")
         self._version = server_version or getattr(app, "version", "0.0.0")
         self._include_only = include_only
         self._exclude = exclude
+        self._cache_ttl = cache_ttl_seconds
+        self._strip_response_headers = {h.lower() for h in strip_response_headers or set()}
         self._tools_cache: list[dict[str, Any]] | None = None
+        self._tools_cached_at: float = 0.0
         self._tools_lock = asyncio.Lock()
 
     async def _tools(self) -> list[dict[str, Any]]:
-        if self._tools_cache is not None:
+        if self._tools_cache is not None and not self._cache_expired():
             return self._tools_cache
         async with self._tools_lock:
-            if self._tools_cache is None:
+            if self._tools_cache is None or self._cache_expired():
                 spec = self._app.openapi() if hasattr(self._app, "openapi") else {}
                 self._tools_cache = openapi_to_tools(
                     spec, include_only=self._include_only, exclude=self._exclude
                 )
+                self._tools_cached_at = time.monotonic()
             return self._tools_cache
+
+    def _cache_expired(self) -> bool:
+        if self._cache_ttl is None:
+            return False
+        return (time.monotonic() - self._tools_cached_at) >= self._cache_ttl
 
     def invalidate_tools(self) -> None:
         self._tools_cache = None
 
-    async def handle(self, request: dict[str, Any]) -> dict[str, Any] | None:
-        """Process a single JSON-RPC message. ``None`` for valid notifications."""
+    async def handle(
+        self,
+        request: dict[str, Any],
+        *,
+        extra_headers: list[tuple[bytes, bytes]] | None = None,
+        client: tuple[str, int] | None = None,
+    ) -> dict[str, Any] | None:
+        """Process a single JSON-RPC message. ``None`` for valid notifications.
+
+        ``extra_headers`` and ``client`` are forwarded to ``tools/call`` so the
+        synthetic inner request carries the real caller's credentials and
+        address (see :func:`hawkapi_mcp._dispatch.dispatch_tool`).
+        """
         if not isinstance(request, dict):  # pyright: ignore[reportUnnecessaryIsInstance]
             return _error(None, _INVALID_REQUEST, "Request must be a JSON object")
         if request.get("jsonrpc") != "2.0":
@@ -87,7 +117,9 @@ class MCPServer:
         is_notification = msg_id is None and "id" not in request
 
         try:
-            result = await self._dispatch_method(method, params)
+            result = await self._dispatch_method(
+                method, params, extra_headers=extra_headers, client=client
+            )
         except RpcError as exc:
             if is_notification:
                 return None
@@ -101,7 +133,14 @@ class MCPServer:
             return None
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
-    async def _dispatch_method(self, method: str, params: dict[str, Any]) -> Any:
+    async def _dispatch_method(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        extra_headers: list[tuple[bytes, bytes]] | None = None,
+        client: tuple[str, int] | None = None,
+    ) -> Any:
         if method == "initialize":
             return {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -115,10 +154,16 @@ class MCPServer:
         if method == "tools/list":
             return {"tools": [_external_tool(t) for t in await self._tools()]}
         if method == "tools/call":
-            return await self._call_tool(params)
+            return await self._call_tool(params, extra_headers=extra_headers, client=client)
         raise RpcError(_METHOD_NOT_FOUND, f"Unknown method: {method}")
 
-    async def _call_tool(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def _call_tool(
+        self,
+        params: dict[str, Any],
+        *,
+        extra_headers: list[tuple[bytes, bytes]] | None = None,
+        client: tuple[str, int] | None = None,
+    ) -> dict[str, Any]:
         name = params.get("name")
         arguments = params.get("arguments") or {}
         if not isinstance(name, str):
@@ -131,7 +176,12 @@ class MCPServer:
             raise RpcError(_METHOD_NOT_FOUND, f"Tool '{name}' not found")
         meta = tool["_meta"]
         status, body, headers = await dispatch_tool(
-            self._app, meta["method"], meta["path"], arguments
+            self._app,
+            meta["method"],
+            meta["path"],
+            arguments,
+            client=client,
+            extra_headers=extra_headers,
         )
         is_error = status >= 400
         return {
@@ -141,8 +191,18 @@ class MCPServer:
             "isError": is_error,
             "structuredContent": {
                 "status": status,
-                "headers": headers,
+                "headers": self._safe_headers(headers),
             },
+        }
+
+    def _safe_headers(self, headers: dict[str, str]) -> dict[str, str]:
+        """Strip credential-bearing response headers before exposing to the agent."""
+        return {
+            k: v
+            for k, v in headers.items()
+            if k.lower() not in _SENSITIVE_HEADERS
+            and k.lower() not in self._strip_response_headers
+            and not _SENSITIVE_HEADER_PATTERN.match(k)
         }
 
 

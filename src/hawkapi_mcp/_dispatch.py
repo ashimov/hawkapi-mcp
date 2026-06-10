@@ -21,17 +21,25 @@ async def dispatch_tool(
     arguments: dict[str, Any],
     *,
     client: tuple[str, int] | None = None,
+    extra_headers: list[tuple[bytes, bytes]] | None = None,
 ) -> tuple[int, bytes, dict[str, str]]:
     """Call a HawkAPI route via raw ASGI and return ``(status, body, headers)``.
 
     ``arguments`` follows the input-schema namespacing built by
     :func:`hawkapi_mcp._tools.openapi_to_tools`: ``path.foo``, ``query.foo``,
     ``header.foo``, and an optional ``body`` field (rendered as JSON).
+
+    ``extra_headers`` are merged into the synthetic ASGI scope before the
+    argument-derived headers. The mount handler uses this to forward the real
+    caller's credentials (Authorization / Cookie) so inner-route ``Depends(auth)``
+    sees the originating request instead of the bridge.
     """
     # Substitute path parameters: ``/users/{user_id}`` + ``path.user_id=42`` → ``/users/42``
     resolved_path = path
     query_pairs: list[str] = []
-    headers: list[tuple[bytes, bytes]] = []
+    # Forwarded credentials (Authorization / Cookie) come first so they are
+    # available to inner-route auth dependencies regardless of tool arguments.
+    headers: list[tuple[bytes, bytes]] = list(extra_headers) if extra_headers else []
     body_bytes = b""
 
     for key, value in arguments.items():

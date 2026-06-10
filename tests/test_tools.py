@@ -110,6 +110,25 @@ def test_exclude_filter() -> None:
     assert [t["name"] for t in tools] == ["b"]
 
 
+def test_cookie_param_excluded_from_input_schema() -> None:
+    spec = _spec(
+        {
+            "/session": {
+                "get": {
+                    "operationId": "session",
+                    "parameters": [
+                        {"in": "cookie", "name": "sid", "schema": {"type": "string"}},
+                        {"in": "query", "name": "q", "schema": {"type": "string"}},
+                    ],
+                }
+            }
+        }
+    )
+    schema = openapi_to_tools(spec)[0]["inputSchema"]
+    assert "cookie.sid" not in schema["properties"]
+    assert "query.q" in schema["properties"]
+
+
 def test_unsupported_methods_skipped() -> None:
     spec = _spec({"/x": {"get": {"operationId": "x"}, "summary": "not-a-method", "trace": {}}})
     # trace is not in the cacheable set; summary is not an HTTP method either.
